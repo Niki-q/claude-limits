@@ -67,6 +67,53 @@ def _usage(tok):
         return json.loads(r.read().decode())
 
 
+def _iso(s):
+    return int(datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()) if s else 0
+
+
+def _win(pct, resets_at, scope=None):
+    return {"used_percentage": round(pct or 0), "resets_at": _iso(resets_at), "scope": scope}
+
+
+def parse(u):
+    """Normalize the usage payload to five_hour/seven_day windows.
+
+    The weekly figure is the *binding* weekly limit: the max of the account-wide
+    weekly cap and any currently-active per-model ("scoped") weekly cap. Missing
+    that scoped cap is what lets a session die despite a low seven_day number.
+    Prefers the authoritative `limits` array; falls back to legacy top-level keys.
+    """
+    lims = u.get("limits")
+    if isinstance(lims, list) and lims:
+        def worst(group):
+            xs = [x for x in lims if x.get("group") == group and x.get("percent") is not None]
+            # For weekly, only weigh the account-wide cap + limits active for current
+            # usage, so an unused model's stale scoped cap can't falsely throttle us.
+            if group == "weekly":
+                relevant = [x for x in xs if x.get("kind") == "weekly_all" or x.get("is_active")]
+                xs = relevant or xs
+            return max(xs, key=lambda x: x.get("percent") or 0) if xs else None
+        sess, week = worst("session"), worst("weekly")
+        if sess or week:
+            sc = ((week or {}).get("scope") or {}).get("model") or {}
+            return {
+                "updated_at": int(time.time()),
+                "five_hour": _win((sess or {}).get("percent"), (sess or {}).get("resets_at")),
+                "seven_day": _win((week or {}).get("percent"), (week or {}).get("resets_at"),
+                                  sc.get("display_name") if (week or {}).get("kind") != "weekly_all" else None),
+            }
+    # Legacy fallback: top-level windows, incl. any per-model weekly_* keys.
+    weekly = [u.get("seven_day") or {}]
+    weekly += [u.get(k) or {} for k in u if k.startswith("seven_day_") and isinstance(u.get(k), dict)]
+    week = max(weekly, key=lambda x: x.get("utilization") or 0)
+    fh = u.get("five_hour") or {}
+    return {
+        "updated_at": int(time.time()),
+        "five_hour": _win(fh.get("utilization"), fh.get("resets_at")),
+        "seven_day": _win(week.get("utilization"), week.get("resets_at")),
+    }
+
+
 def fetch():
     """Return (data, err). Refreshes token only when expired or 401."""
     try:
@@ -93,11 +140,7 @@ def fetch():
     except Exception:
         return None, "network-error"
 
-    iso = lambda s: int(datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()) if s else 0
-    return {"updated_at": int(time.time()),
-            **{w: {"used_percentage": round((u.get(w) or {}).get("utilization") or 0),
-                   "resets_at": iso((u.get(w) or {}).get("resets_at"))}
-               for w in ("five_hour", "seven_day")}}, None
+    return parse(u), None
 
 
 def dur(sec):
@@ -108,8 +151,12 @@ def dur(sec):
 
 def line(d):
     now = time.time()
-    return " ".join(f"{k}={d[w]['used_percentage']}% reset_in={dur(d[w]['resets_at'] - now)}"
-                    for k, w in (("5h", "five_hour"), ("7d", "seven_day")))
+    out = []
+    for k, w in (("5h", "five_hour"), ("7d", "seven_day")):
+        e = d[w]
+        tag = f"({e['scope']})" if e.get("scope") else ""
+        out.append(f"{k}={e['used_percentage']}%{tag} reset_in={dur(e['resets_at'] - now)}")
+    return " ".join(out)
 
 
 def main():
