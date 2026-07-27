@@ -5,17 +5,25 @@ Reads OAuth creds from $CLAUDE_CONFIG_DIR/.credentials.json, refreshes the
 access token only when expired or rejected (never rotates a still-valid token
 out from under a live Claude Code session), and prints a one-line status.
 
+Prefers the numbers the hub's usage-poller already wrote to disk, so the guard
+on every profile doesn't add its own traffic to the usage API.
+
 Usage:
   limits.py                     one-line status, exit 0
   limits.py --json              raw JSON
   limits.py --wait five_hour    block until that window resets, then print
                                 fresh status and exit (run via run_in_background)
+                                — survives an unreachable API, never exits 1
 """
 import json, os, sys, time, tempfile, urllib.request, urllib.error
 from datetime import datetime
 
 CFG = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
 CRED = os.path.join(CFG, ".credentials.json")
+# CLAUDE_CONFIG_DIR — это и есть ~/.claude-<profile>, куда usage-poller хаба
+# атомарно пишет свежие цифры (см. lib/usage-poller.js: rateLimitsPath/atomicWrite).
+CACHE_FILE = os.path.join(CFG, "abtop-rate-limits.json")
+CACHE_TTL = 300  # = TICK_MS поллера; свежее — в сеть не идём вообще
 USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
 TOKEN_URL = "https://platform.claude.com/v1/oauth/token"
 CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"  # Claude Code public OAuth client
@@ -114,8 +122,42 @@ def parse(u):
     }
 
 
-def fetch():
-    """Return (data, err). Refreshes token only when expired or 401."""
+def _from_cache(max_age=CACHE_TTL):
+    """Цифры с диска в том же формате, что отдаёт parse(), или None.
+
+    Гвард стоит на каждом tool-call каждого профиля, и параллельно по тому же API
+    ходит поллер хаба — вместе они выбивают 429 ровно тогда, когда лимит и правда
+    близко. Поллер уже держит свежие цифры на диске: берём их и не подливаем.
+    max_age=None — сгодится любой возраст (путь --wait: нужен только resets_at,
+    а он не двигается).
+    """
+    try:
+        j = json.load(open(CACHE_FILE))
+        fh, sd = j["five_hour"], j["seven_day"]
+    except Exception:
+        return None
+    if max_age is not None and time.time() - (j.get("fetched_at") or 0) > max_age:
+        return None
+    # Тот же «binding weekly», что и в parse(): худшее из аккаунтного и per-model
+    # капа. Иначе с диска придёт низкий 7d, а сессию убьёт скоупнутый лимит модели.
+    # ponytail: поллер не пишет is_active для scoped — протухший чужой кап может
+    # завысить 7d; чинить, когда это реально помешает (гвард смотрит только на 5h).
+    week, scope = sd, None
+    for s in j.get("scoped") or []:
+        if (s.get("used_percentage") or 0) > (week.get("used_percentage") or 0):
+            week, scope = s, s.get("label")
+    def w(x, sc=None):
+        return {"used_percentage": round(x.get("used_percentage") or 0),
+                "resets_at": x.get("resets_at") or 0, "scope": sc}
+    return {"updated_at": j.get("fetched_at") or int(time.time()),
+            "five_hour": w(fh), "seven_day": w(week, scope)}
+
+
+def fetch(cache_max_age=CACHE_TTL):
+    """Return (data, err). Disk cache first, then API; token refresh on expiry/401."""
+    d = _from_cache(cache_max_age)
+    if d:
+        return d, None
     try:
         data = json.load(open(CRED))
         c = data["claudeAiOauth"]
@@ -159,18 +201,48 @@ def line(d):
     return " ".join(out)
 
 
+def _sleep_until(target):
+    # Короткими шагами: процесс могут прибить, и следующий запуск должен просто
+    # доспать остаток, а не начинать сначала.
+    while time.time() < target:
+        time.sleep(min(30, max(1, target - time.time())))
+
+
+def wait(win):
+    """Дождаться сброса окна. Никогда не выходит с ошибкой (кроме no-credentials).
+
+    Раньше --wait падал на первом же fetch(): на 90% usage API как раз отдаёт 429,
+    то есть команда «подожди сброса» умирала ровно там, где нужна (наблюдалось три
+    раза подряд). Ждать можно и без API: resets_at стабилен, берём его из кэша на
+    диске любой свежести, а не достучались вообще — спим и пробуем снова.
+    """
+    misses, delay = 0, 300
+    while True:
+        d, err = fetch()
+        if err == "no-credentials":
+            print("error: no-credentials"); sys.exit(1)  # ждать нечего, не чинится
+        target = (d or _from_cache(None) or {}).get(win, {}).get("resets_at", 0)
+        if target and time.time() < target + 5:
+            _sleep_until(target + 5)
+            continue
+        if d:
+            # ponytail: цифры могут быть до CACHE_TTL старыми (поллер ещё не успел
+            # обновиться после сброса) — агент по SKILL.md всё равно перечекивает.
+            print(f"reset done: {line(d)}"); return
+        misses += 1
+        if misses >= 5:  # ~75 мин глухого API после сброса — будим агента, он перепроверит
+            print(f"reset probably done (API unreachable: {err})"); return
+        time.sleep(delay)
+        delay = min(delay * 2, 3600)
+
+
 def main():
     args = sys.argv[1:]
+    if "--wait" in args:
+        wait(args[args.index("--wait") + 1]); return
     d, err = fetch()
     if not d:
         print(f"error: {err}"); sys.exit(1)
-    if "--wait" in args:
-        win = args[args.index("--wait") + 1]
-        target = d[win]["resets_at"] + 5
-        while time.time() < target:
-            time.sleep(min(30, max(1, target - time.time())))
-        d2, err = fetch()
-        print(f"reset done: {line(d2) if d2 else f'error: {err}'}"); return
     print(json.dumps(d) if "--json" in args else line(d))
 
 

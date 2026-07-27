@@ -21,6 +21,14 @@ Output (one line): `5h=37% reset_in=0h21m 7d=27% reset_in=1h41m`
 - `7d` — the weekly window; resets are gradual, treat ≥90% as a hard stop.
 - `--json` for raw data, `--wait five_hour|seven_day` to block until reset.
 - `error: rate-limited-429` — don't retry in a loop; check again after a few minutes.
+  (`--wait` is immune: it falls back to the reset time cached on disk and keeps sleeping.)
+
+## One account, all agents
+
+Fork-agents and sub-agents burn the **same** 5h window as the parent — the budget is
+split between every live agent, not handed out per agent. Three parallel agents on a
+50% budget still share one 50%. Count their spend as yours: check limits before
+fanning out, and treat a fan-out as one big chunk of work, not free capacity.
 
 ## Hard stop — the rule that keeps you alive
 
@@ -77,6 +85,23 @@ When the binding weekly is a per-model scoped cap — the check prints it as
 
 ## Waiting for reset without dying
 
+**Inside a claude-hub multi tab (env `HUB_TERM_ID` is set):** ask the hub to hop you to a
+fresher subscription before you consider waiting at all — it kills+resumes your session
+under a different profile, same context, no idle time:
+
+```bash
+curl -s -X POST http://127.0.0.1:7788/api/multi/hop-request \
+  -H 'content-type: application/json' -d "{\"term_id\":\"$HUB_TERM_ID\"}"
+# {"ok":true,"hopped":true,"profile":"pine"}   → you're already moving, just end this turn
+# {"ok":true,"hopped":false,"parked":true}     → no fresher profile either, fall through below
+```
+
+The PreToolUse guard puts this same curl first in its block message when `HUB_TERM_ID` is
+set — hop first, wait only as a fallback.
+
+If `HUB_TERM_ID` is unset (not a hub tab) or the hop response says `parked`, wait for reset
+the normal way:
+
 Never busy-wait in the foreground and never end the turn with "I'll continue
 later" — the agent just dies. Instead start the wait as a background process;
 when it exits, you are re-invoked automatically with zero tokens spent while
@@ -86,6 +111,10 @@ sleeping:
 # Bash tool with run_in_background: true
 python "$CLAUDE_CONFIG_DIR/skills/claude-limits/scripts/limits.py" --wait five_hour
 ```
+
+`--wait` exits 0 and never dies on a 429 or a network blip — it waits on the reset
+time cached on disk. If it printed `error:` and exited instantly, that is a bug,
+not a signal to relaunch it in a loop.
 
 On wake-up: re-run the plain check first. If the window really reset — resume
 from your saved progress. If not (the harness may kill long background
