@@ -5,9 +5,13 @@ description: Check Claude subscription rate limits (5-hour and 7-day windows) an
 
 # Claude Limits
 
-One cheap command answers everything. The script is self-contained: it calls
-the usage API directly with the profile's OAuth creds and auto-refreshes an
-expired token.
+One cheap command answers everything. The script never calls the usage API
+itself — it only reads what the `abtop-usage-poller` daemon already wrote to
+`$CLAUDE_CONFIG_DIR/abtop-rate-limits.json` (that daemon is the only thing
+allowed to hit `/api/oauth/usage`; every session doing its own fetch is what
+fanned out into a 429 storm on 2026-09-14). If the cache is stale and the
+daemon looks dead, it tries to relaunch it — it never falls back to a direct
+API call.
 
 ## Check
 
@@ -15,13 +19,24 @@ expired token.
 python "$CLAUDE_CONFIG_DIR/skills/claude-limits/scripts/limits.py"
 ```
 
+Run this via the **Bash tool**, not PowerShell — PowerShell doesn't expand `$VAR`
+(needs `$env:VAR`), so the bare `$CLAUDE_CONFIG_DIR` above resolves to nothing and
+python fails with "No such file or directory". If you must use the PowerShell tool:
+
+```powershell
+python "$env:CLAUDE_CONFIG_DIR\skills\claude-limits\scripts\limits.py"
+```
+
 Output (one line): `5h=37% reset_in=0h21m 7d=27% reset_in=1h41m`
 
 - `5h` — the 5-hour session window; resets fully at `reset_in`.
-- `7d` — the weekly window; resets are gradual, treat ≥90% as a hard stop.
+- `7d` — the weekly window; resets are gradual, treat ≥98% as a hard stop.
 - `--json` for raw data, `--wait five_hour|seven_day` to block until reset.
-- `error: rate-limited-429` — don't retry in a loop; check again after a few minutes.
-  (`--wait` is immune: it falls back to the reset time cached on disk and keeps sleeping.)
+- `error: poller-stale` — the poller daemon is alive but hasn't ticked since the
+  cache went stale; check again in a bit, don't loop tightly.
+- `error: poller-down-could-not-restart` — the daemon isn't running and couldn't be
+  relaunched; tell the user, don't retry in a loop.
+  (`--wait` tolerates both: it keeps sleeping on the reset time cached on disk.)
 
 ## One account, all agents
 
@@ -39,7 +54,7 @@ background jobs first". There is no cheap call — every tool call spends tokens
 and one parallel batch at high usage can jump you to 100% and kill the session
 mid-action. That is exactly how agents die.
 
-At `5h ≥ 85%` you are in the red zone: assume the **next batch of calls could be
+At `5h ≥ 90%` you are in the red zone: assume the **next batch of calls could be
 your last**. The only safe moves, in order:
 
 1. Write a one-line progress note (where you are, what's left).
@@ -47,8 +62,9 @@ your last**. The only safe moves, in order:
    `--wait five_hour` in the background (see below).
 3. **Stop.** Do not send another working tool call this window.
 
-Re-checks lag reality: calls in the turn you're already in have spent tokens the
-API hasn't billed back yet. Leave margin — treat **85% as 100%**.
+At `5h ≥ 95%` it's a hard stop — no more tool calls this window, period, even
+mid-task. Re-checks lag reality: calls in the turn you're already in have spent
+tokens the API hasn't billed back yet. Leave margin — treat **95% as 100%**.
 
 ## Budgeting long work
 
@@ -58,11 +74,11 @@ Default budget: **50% of the 5h window** unless the user set another number.
    go to **Hard stop** above — do not start "warming up".
 2. Re-check after every big chunk of work (roughly every 10–15 minutes of active
    tool use) — one cheap tool call, don't skip it.
-3. While `5h < budget` and `7d < 90` — keep working.
+3. While `5h < budget` and `7d < 98` — keep working.
 4. Over budget → save progress (todo list / progress file), then wait for reset
    (below). Don't burn the remaining margin "finishing one more thing": the
    margin is what keeps the interactive user unblocked.
-5. `7d ≥ 90` → waiting for the 5h reset won't help. Report to the user and stop
+5. `7d ≥ 98` → waiting for the 5h reset won't help. Report to the user and stop
    instead of looping.
 
 ## Switching model instead of dying (weekly cap)
@@ -74,13 +90,13 @@ When the binding weekly is a per-model scoped cap — the check prints it as
    `"fallbackModel": ["claude-sonnet-5","claude-haiku-4-5"]`. Claude Code drops to
    these when the primary model is overloaded/unavailable. Covers overload; may not
    fire on a pure quota block — hence the steps below.
-2. **Scoped weekly ≥ 85%(Model)** and that Model is the one you're running on →
+2. **Scoped weekly ≥ 95%(Model)** and that Model is the one you're running on →
    don't burn the rest of it. Do the heavy work in a **subagent on a cheaper model**
    (`Agent` tool with `model: sonnet` / `haiku`): the subagent bills the cheaper
    model's quota, not the capped one. Reserve the capped model for light steps.
 3. If the whole session should move down, tell the user to run `/model` (you can't
    switch your own session's model from inside a tool call).
-4. Only the account-wide `7d` (no model tag) at ≥ 90 is a true hard stop — a scoped
+4. Only the account-wide `7d` (no model tag) at ≥ 98 is a true hard stop — a scoped
    cap just means "change model", not "quit".
 
 ## Waiting for reset without dying
@@ -111,6 +127,8 @@ sleeping:
 # Bash tool with run_in_background: true
 python "$CLAUDE_CONFIG_DIR/skills/claude-limits/scripts/limits.py" --wait five_hour
 ```
+
+(same PowerShell caveat as the Check section above — use `$env:CLAUDE_CONFIG_DIR` there.)
 
 `--wait` exits 0 and never dies on a 429 or a network blip — it waits on the reset
 time cached on disk. If it printed `error:` and exited instantly, that is a bug,

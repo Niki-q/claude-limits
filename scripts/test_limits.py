@@ -1,10 +1,12 @@
 #!/usr/bin/env python
 """Тесты скилла claude-limits: python test_limits.py (без фреймворков).
 
-Покрывают ровно те пять багов, из-за которых агент умирал на лимите:
-кэш с диска вместо лишнего похода в API, --wait переживающий 429, гвард
-пропускающий зрение (Read/BashOutput) и подсказывающий hop в хаб-табе.
-Сеть не трогается: _usage/fetch подменяются, у фейкового профиля нет creds.
+Покрывают ровно те баги, из-за которых агент умирал на лимите или сажал API
+в 429: limits.py никогда не ходит в /api/oauth/usage сама (только читает
+кэш abtop-поллера, а при мёртвом поллере пытается его поднять), --wait
+переживает мёртвый/недостижимый поллер, гвард пропускает зрение
+(Read/BashOutput) и подсказывает hop в хаб-табе.
+Сеть не трогается: _poller_alive/_start_poller/fetch подменяются.
 """
 import contextlib, io, json, os, shutil, subprocess, sys, tempfile, time
 
@@ -27,7 +29,7 @@ def check(cond, name):
 # ---------------------------------------------------------------- limits.py
 
 def write_disk_cache(age_sec, pct=42, reset_in=600, scoped=None):
-    """То, что пишет usage-poller хаба (lib/usage-poller.js)."""
+    """То, что пишет демон abtop-usage-poller.py в abtop-rate-limits.json."""
     now = int(time.time())
     j = {"source": "test", "updated_at": now - age_sec, "fetched_at": now - age_sec,
          "five_hour": {"used_percentage": pct, "resets_at": now + reset_in},
@@ -41,15 +43,16 @@ def write_disk_cache(age_sec, pct=42, reset_in=600, scoped=None):
 
 
 def boom(*a, **k):
-    raise AssertionError("API called, but the disk cache was fresh")
+    raise AssertionError("poller was probed, but the disk cache was fresh")
 
 
 def test_fresh_cache_wins():
     write_disk_cache(age_sec=10, pct=42,
                      scoped=[{"label": "Opus", "used_percentage": 88, "resets_at": 1}])
-    limits._usage = boom
+    limits._poller_alive = boom
+    limits._start_poller = boom
     d, err = limits.fetch()
-    check(err is None and d["five_hour"]["used_percentage"] == 42, "fresh disk cache beats API")
+    check(err is None and d["five_hour"]["used_percentage"] == 42, "fresh disk cache beats poller check")
     check(set(d) == {"updated_at", "five_hour", "seven_day"}
           and set(d["five_hour"]) == {"used_percentage", "resets_at", "scope"},
           "--json structure unchanged")
@@ -57,20 +60,31 @@ def test_fresh_cache_wins():
           "scoped weekly cap is the binding one")
 
 
-def test_stale_cache_goes_to_api():
+def test_stale_cache_poller_alive_waits():
     write_disk_cache(age_sec=9999)
-    cred = os.path.join(TMP, ".credentials.json")
-    with open(cred, "w") as f:
-        json.dump({"claudeAiOauth": {"accessToken": "tok",
-                                     "expiresAt": int(time.time() * 1000) + 10 ** 7}}, f)
-    limits.CRED = cred
-    seen = []
-    limits._usage = lambda tok: (seen.append(tok), {
-        "five_hour": {"utilization": 77, "resets_at": "2026-07-26T12:00:00Z"},
-        "seven_day": {"utilization": 11, "resets_at": "2026-08-01T12:00:00Z"}})[1]
+    limits._poller_alive = lambda: True
+    limits._start_poller = boom
     d, err = limits.fetch()
-    check(seen == ["tok"] and d["five_hour"]["used_percentage"] == 77,
-          "stale disk cache falls through to API")
+    check(d is None and err == "poller-stale",
+          "stale cache + live poller: wait for its next tick, never call the API ourselves")
+
+
+def test_stale_cache_poller_dead_gets_restarted():
+    write_disk_cache(age_sec=9999)
+    limits._poller_alive = lambda: False
+    limits._start_poller = lambda: True
+    d, err = limits.fetch()
+    check(d is None and err == "poller-was-down-restarted",
+          "a dead poller is relaunched, this script still never fetches usage itself")
+
+
+def test_stale_cache_poller_cannot_restart():
+    write_disk_cache(age_sec=9999)
+    limits._poller_alive = lambda: False
+    limits._start_poller = lambda: False
+    d, err = limits.fetch()
+    check(d is None and err == "poller-down-could-not-restart",
+          "an unrestartable poller is reported as an error, never papered over with a direct API call")
 
 
 def run_wait(win="five_hour"):
@@ -80,12 +94,12 @@ def run_wait(win="five_hour"):
     return buf.getvalue()
 
 
-def test_wait_survives_429():
+def test_wait_survives_dead_poller_until_relaunched():
     now = time.time()
     done = {"updated_at": int(now),
             "five_hour": {"used_percentage": 3, "resets_at": now - 60, "scope": None},
             "seven_day": {"used_percentage": 7, "resets_at": now + 8600, "scope": None}}
-    seq = [(None, "rate-limited-429"), (done, None)]
+    seq = [(None, "poller-was-down-restarted"), (done, None)]
     limits.fetch = lambda *a, **k: seq.pop(0)
     limits._from_cache = lambda max_age=None: None
     slept, real = [], time.sleep
@@ -94,7 +108,7 @@ def test_wait_survives_429():
         out = run_wait()
     finally:
         time.sleep = real
-    check("reset done" in out and slept, "429 on the first fetch does not kill --wait")
+    check("reset done" in out and slept, "poller being dead on the first fetch does not kill --wait")
 
 
 def test_wait_uses_cached_reset_without_api():
@@ -103,24 +117,64 @@ def test_wait_uses_cached_reset_without_api():
     done = {"updated_at": int(now),
             "five_hour": {"used_percentage": 3, "resets_at": now - 60, "scope": None},
             "seven_day": {"used_percentage": 7, "resets_at": now + 8600, "scope": None}}
-    seq = [(None, "rate-limited-429"), (done, None)]
+    seq = [(None, "poller-stale"), (done, None)]
     limits.fetch = lambda *a, **k: seq.pop(0)
     limits._from_cache = lambda max_age=None: {"five_hour": {"resets_at": target}}
+    limits.CACHE_FILE = os.path.join(TMP, "does-not-exist.json")  # retry loop can't read it -> falls through fast
     woke = []
     limits._sleep_until = woke.append
-    out = run_wait()
+    slept, real = [], time.sleep
+    time.sleep = slept.append
+    try:
+        out = run_wait()
+    finally:
+        time.sleep = real
     check(woke and abs(woke[0] - (target + 5)) < 1 and "reset done" in out,
-          "--wait sleeps to the resets_at cached on disk when the API is down")
+          "--wait sleeps to the resets_at cached on disk while the poller is stale")
 
 
-def test_wait_gives_up_only_on_no_credentials():
-    limits.fetch = lambda *a, **k: (None, "no-credentials")
+def test_wait_uses_forced_fetch_after_retries_exhausted():
+    """Регрессия (TickTick, 2026-09-07): после пересечения resets_at первый же fetch()
+    мог вернуть тот же протухший диск-кэш поллера (до 300с, поллер ещё не успел
+    отписать новое окно) — и --wait печатал 'reset done' со СТАРЫМ процентом
+    (наблюдалось вживую: 'reset done: 5h=90%' сразу же снова блокировался гвардом).
+    Раньше это чинилось форсированным живым API-запросом; теперь --wait вообще не
+    имеет права ходить в API — после исчерпания дисковых ретраев решение отдаётся
+    fetch(cache_max_age=0) (жив/поднят поллер), и именно её результат обязан
+    победить протухший снэпшот."""
+    now = time.time()
+    stale = {"updated_at": int(now),
+             "five_hour": {"used_percentage": 90, "resets_at": now + 2, "scope": None},
+             "seven_day": {"used_percentage": 7, "resets_at": now + 8600, "scope": None}}
+    fresh = {"updated_at": int(now),
+             "five_hour": {"used_percentage": 3, "resets_at": now + 18000, "scope": None},
+             "seven_day": {"used_percentage": 7, "resets_at": now + 8600, "scope": None}}
+
+    def fake_fetch(cache_max_age=limits.CACHE_TTL):
+        return (fresh, None) if cache_max_age == 0 else (stale, None)
+    limits.fetch = fake_fetch
+    limits._from_cache = lambda max_age=None: None
+    limits._sleep_until = lambda target: None
+    limits.CACHE_FILE = os.path.join(TMP, "does-not-exist.json")  # retry loop can't read it -> falls through
+    slept, real = [], time.sleep
+    time.sleep = slept.append
+    try:
+        out = run_wait()
+    finally:
+        time.sleep = real
+    check("reset done" in out, "--wait slept then declared reset done")
+    check("90%" not in out and "3%" in out,
+          "the forced fetch(cache_max_age=0) result wins over the stale pre-reset snapshot")
+
+
+def test_wait_gives_up_only_on_unrestartable_poller():
+    limits.fetch = lambda *a, **k: (None, "poller-down-could-not-restart")
     limits._from_cache = lambda max_age=None: None
     try:
         run_wait()
-        check(False, "no-credentials exits 1")
+        check(False, "an unrestartable poller exits 1")
     except SystemExit as e:
-        check(e.code == 1, "no-credentials is the only fatal --wait error")
+        check(e.code == 1, "poller-down-could-not-restart is the only fatal --wait error")
 
 
 # ------------------------------------------------------------ limit_guard.py
@@ -174,6 +228,15 @@ def test_guard_hop_hint():
     check(rc == 2 and "hop-request" not in err, "no hop hint without HUB_TERM_ID")
 
 
+def test_guard_lets_the_hop_curl_through():
+    # Регрессия: гвард подсказывает hop-request, но раньше блокировал саму curl-команду
+    # тем же гвардом на следующем тул-колле — агент не мог ни спастись, ни ждать осмысленно.
+    cmd = ('curl -s -X POST http://127.0.0.1:7788/api/multi/hop-request '
+           '-H "content-type: application/json" -d "{\\"term_id\\":\\"term-7\\"}"')
+    rc, _ = guard(hub="term-7", tool_input={"command": cmd})
+    check(rc == 0, "hop-request curl call itself is not blocked")
+
+
 def test_guard_fails_open():
     for name, stdin in (("broken json", "{not json"), ("empty stdin", "")):
         rc, err = guard(stdin=stdin)
@@ -184,11 +247,15 @@ def test_guard_fails_open():
 
 if __name__ == "__main__":
     try:
-        for fn in (test_fresh_cache_wins, test_stale_cache_goes_to_api,
-                   test_wait_survives_429, test_wait_uses_cached_reset_without_api,
-                   test_wait_gives_up_only_on_no_credentials,
+        for fn in (test_fresh_cache_wins, test_stale_cache_poller_alive_waits,
+                   test_stale_cache_poller_dead_gets_restarted,
+                   test_stale_cache_poller_cannot_restart,
+                   test_wait_survives_dead_poller_until_relaunched,
+                   test_wait_uses_cached_reset_without_api,
+                   test_wait_uses_forced_fetch_after_retries_exhausted,
+                   test_wait_gives_up_only_on_unrestartable_poller,
                    test_guard_lets_the_agent_see, test_guard_hop_hint,
-                   test_guard_fails_open):
+                   test_guard_lets_the_hop_curl_through, test_guard_fails_open):
             fn()
     finally:
         shutil.rmtree(TMP, ignore_errors=True)

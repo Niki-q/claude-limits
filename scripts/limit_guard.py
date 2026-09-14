@@ -50,8 +50,13 @@ SEEING = {"Read", "BashOutput", "TaskOutput"}
 
 
 def is_own_limit_call(data):
+    cmd = (data.get("tool_input") or {}).get("command") or ""
+    # hop-request — самоспасение, которое hop_line() же и подсказал; блокировать его
+    # тем же гвардом — замкнутый круг (агент видит подсказку, пробует её выполнить,
+    # получает тот же блок на саму curl-команду).
     return (data.get("tool_name") in SEEING
-            or "limits.py" in ((data.get("tool_input") or {}).get("command") or ""))
+            or "limits.py" in cmd
+            or "hop-request" in cmd)
 
 
 def hop_line():
@@ -135,9 +140,24 @@ def disarm():
 
 
 def main():
-    if os.environ.get("LIMIT_GUARD_OFF"):
-        allow()
     data = stdin_json()
+    # per-chat override: hub's 🛡️ button writes 'on'/'off' into this file per session_id —
+    # takes effect on the VERY NEXT hook call (this script is a fresh process every time, no
+    # restart/hop needed). An explicit 'on' HAS TO beat LIMIT_GUARD_OFF: that env var is fixed
+    # at process spawn (inherited from whatever the OS-level var was back then) and can be
+    # silently stale for a long-lived session — a session spawned while it was set stays
+    # blind for its whole life unless something can override it without a restart. Untouched
+    # (no file) falls back to the env var, same as always.
+    sid = data.get("session_id")
+    state_file = TMP / f"limit_guard_state_{sid}.txt" if sid else None
+    state = None
+    if state_file:
+        try:
+            state = state_file.read_text().strip()
+        except Exception:
+            pass
+    if state == "off" or (state != "on" and os.environ.get("LIMIT_GUARD_OFF")):
+        allow()
     pct, rmin = check()
     if pct is None:
         allow()
